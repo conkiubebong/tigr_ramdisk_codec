@@ -3,7 +3,7 @@
 # Oracles: System.IO.Compression.GZipStream makes the gzip vectors and re-reads the module's output.
 # Real ramdisks are cut from boot.img files under -ReleaseModels when that folder exists (optional).
 param(
-    [string]$Daomai = 'daomai',
+    [string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }),
     [string[]]$Models = @('G950', 'G960', 'G965'),
     [string]$ReleaseModels = 'E:\github\AOSP_16_R2\AOSP_16_R2\release_model'
 )
@@ -91,17 +91,20 @@ try {
     }
 
     # ---- dependencies for the scratch build
-    Push-Location $work
-    try {
-        foreach ($d in 'tigr_compression-0.3.1', 'tigr_deflate-0.4.0', 'tigr_base64-0.2.1', 'tigr_bytesutil-0.2.1', 'tigr_lz4-0.1.5', 'tigr_fs-0.2.2', 'tigr_win32-0.2.2') {
-            $name = $d -replace '-[0-9.]+$', ''
-            if (Test-Path (Join-Path $work "modules\$name")) { continue }
-            & $Daomai install -y $d | Out-Null
-            if ($LASTEXITCODE -ne 0 -and -not (Test-Path (Join-Path $work "modules\$name"))) { throw "install $d failed" }
-        }
-    } finally { Pop-Location }
+    # Dependencies are looked up beside this repository (../tigr_x), as the CI does; a missing one
+    # (tigr_lz4 is used only as a cross-check oracle) is cloned from GitHub at the given tag.
+    $parent = Split-Path $root -Parent
     $paths = @('--path', $root)
-    foreach ($d in 'tigr_compression', 'tigr_deflate', 'tigr_base64', 'tigr_bytesutil', 'tigr_lz4', 'tigr_fs', 'tigr_win32') { $paths += @('--path', (Join-Path $work "modules\$d")) }
+    $deps = [ordered]@{ tigr_compression = 'v0.3.1'; tigr_deflate = 'v0.4.0'; tigr_base64 = 'v0.2.1'; tigr_bytesutil = 'v0.2.1'; tigr_lz4 = 'v0.1.5'; tigr_fs = 'v0.2.2'; tigr_win32 = 'v0.2.2' }
+    foreach ($name in $deps.Keys) {
+        $dir = Join-Path $parent $name
+        if (-not (Test-Path $dir)) {
+            $dir = Join-Path $work $name
+            git clone --quiet --depth 1 --branch $deps[$name] "https://github.com/conkiubebong/$name.git" $dir
+            if ($LASTEXITCODE -ne 0) { throw "cannot get $name" }
+        }
+        $paths += @('--path', $dir)
+    }
     $exe = Join-Path $work 'test_codec.exe'
     & $Daomai build (Join-Path $PSScriptRoot 'test_codec.tg') @paths --target=windows -o $exe
     if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED test_codec (build)'; $failed++ }
