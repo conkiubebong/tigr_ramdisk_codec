@@ -1,29 +1,38 @@
 {
-    "name":  "tigr_ramdisk_codec",
-    "description":  "Android ramdisk codec: magic detection, decompress_auto, lz4 legacy and frame codec, gzip via tigr_compression.",
-    "summary":  "Detect and decompress Android ramdisks (gzip, LZ4 legacy, LZ4 frame) by magic, and compress to gzip or LZ4: header flags, CRC and checksums verified, output readable by gunzip.",
-    "domain":  "android-device",
-    "use_when":  "Decompress and recompress the ramdisk cut from boot.img or vendor_boot before and after editing the cpio with tigr_cpio; xz, bzip2, lzma and zstd are only detected.",
-    "keywords":  [
-                     "ramdisk",
-                     "gzip",
-                     "lz4",
-                     "lz4 legacy",
-                     "lz4 frame",
-                     "compression",
-                     "boot.img",
-                     "initramfs",
-                     "android",
-                     "rom"
-                 ],
-    "latest":  "",
-    "versions":  {
-
-                 },
-    "imports":  [
-                    "ramdisk_codec"
-                ],
-    "verified_targets":  [
-
-                         ]
+  "name": "tigr_ramdisk_codec",
+  "description": "Android ramdisk codec: magic detection, decompress_auto, lz4 legacy and frame codec, gzip via tigr_compression.",
+  "summary": "Detect and decompress Android ramdisks (gzip, LZ4 legacy, LZ4 frame) by magic, and compress to gzip or LZ4: header flags, CRC and checksums verified, output readable by gunzip.",
+  "domain": "android-device",
+  "use_when": "Decompress and recompress the ramdisk cut from boot.img or vendor_boot before and after editing the cpio with tigr_cpio; xz, bzip2, lzma and zstd are only detected.",
+  "keywords": [
+    "ramdisk",
+    "gzip",
+    "lz4",
+    "lz4 legacy",
+    "lz4 frame",
+    "compression",
+    "boot.img",
+    "initramfs",
+    "android",
+    "rom"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_ramdisk_codec/releases/download/v0.1.0/tigr_ramdisk_codec-v0.1.0.zip",
+      "sha256": "7c4b873d72eadd9a67bcdf7fcb4056dd944bf42ff23e3123d01bd6aef5c6165a",
+      "date": "2026-12-22",
+      "dependencies": {
+        "tigr_compression": "v0.3.1",
+        "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    }
+  },
+  "imports": [
+    "ramdisk_codec"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
