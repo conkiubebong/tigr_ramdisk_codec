@@ -1,1 +1,620 @@
-# ramdisk_codec: public re-exports for tigr_ramdisk_codec
+"""Android ramdisk codec: format detection, auto decompression, gzip, LZ4 legacy and LZ4 frame.
+
+All data are list[int] of byte values 0..255. gzip is delegated to tigr_compression
+(RFC 1952, CRC-32 and ISIZE checked); LZ4 block, legacy and frame codecs live here.
+"""
+
+from compression import gzip_decoder, gzip_compress_level
+
+FMT_GZIP: str = "gzip"
+FMT_LZ4_LEGACY: str = "lz4_legacy"
+FMT_LZ4_FRAME: str = "lz4_frame"
+FMT_XZ: str = "xz"
+FMT_BZIP2: str = "bzip2"
+FMT_LZMA: str = "lzma"
+FMT_ZSTD: str = "zstd"
+FMT_CPIO: str = "cpio"
+FMT_UNKNOWN: str = "unknown"
+
+LEGACY_BLOCK: int = 8388608
+DEFAULT_MAX_OUTPUT: int = 1073741824
+
+
+def _check_bytes(data: list[int]) -> None:
+    for b in data:
+        if b < 0 or b > 255:
+            raise ValueError("ramdisk_codec: input item is not a byte")
+
+
+def _u32le(d: list[int], p: int) -> int:
+    return d[p] | (d[p + 1] << 8) | (d[p + 2] << 16) | (d[p + 3] << 24)
+
+
+def _put_u32le(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 24) & 255)
+
+
+# ---------------------------------------------------------------- detection
+
+def detect(data: list[int]) -> str:
+    """Name the format of data by its magic bytes (see the FMT_* constants)."""
+    n: int = len(data)
+    if n >= 2 and data[0] == 31 and data[1] == 139:
+        return FMT_GZIP
+    if n >= 4 and data[0] == 2 and data[1] == 33 and data[2] == 76 and data[3] == 24:
+        return FMT_LZ4_LEGACY
+    if n >= 4 and data[1] == 34 and data[2] == 77 and data[3] == 24 and data[0] == 4:
+        return FMT_LZ4_FRAME
+    if n >= 4 and data[1] == 42 and data[2] == 77 and data[3] == 24 and data[0] >= 80 and data[0] <= 95:
+        return FMT_LZ4_FRAME
+    if n >= 6 and data[0] == 253 and data[1] == 55 and data[2] == 122 and data[3] == 88 and data[4] == 90 and data[5] == 0:
+        return FMT_XZ
+    if n >= 3 and data[0] == 66 and data[1] == 90 and data[2] == 104:
+        return FMT_BZIP2
+    if n >= 4 and data[0] == 40 and data[1] == 181 and data[2] == 47 and data[3] == 253:
+        return FMT_ZSTD
+    if n >= 13 and data[0] == 93 and data[1] == 0 and data[2] == 0:
+        return FMT_LZMA
+    if n >= 6 and data[0] == 48 and data[1] == 55 and data[2] == 48 and data[3] == 55 and data[4] == 48 and (data[5] == 49 or data[5] == 50):
+        return FMT_CPIO
+    return FMT_UNKNOWN
+
+
+# ---------------------------------------------------------------- gzip
+
+def gzip_decompress(data: list[int], max_output: int = DEFAULT_MAX_OUTPUT) -> list[int]:
+    """Decode every gzip member (header flags, CRC-32 and ISIZE checked).
+
+    Zero bytes after the last member (boot image padding) are accepted; any other
+    trailing byte raises ValueError, as do truncation and checksum errors.
+    """
+    if len(data) == 0 or max_output < 0:
+        raise ValueError("ramdisk_codec: invalid gzip input or output limit")
+    _check_bytes(data)
+    out: list[int] = []
+    rest: list[int] = data
+    while True:
+        dec = gzip_decoder(max_output - len(out), False)
+        part: list[int] = dec.feed(rest)
+        dec.finish()
+        out.extend(part)
+        rest = dec.unused()
+        if len(rest) == 0:
+            return out
+        zero: bool = True
+        for b in rest:
+            if b != 0:
+                zero = False
+                break
+        if zero:
+            return out
+        if len(rest) < 2 or rest[0] != 31 or rest[1] != 139:
+            raise ValueError("ramdisk_codec: trailing data after gzip member")
+
+
+def gzip_compress(data: list[int], level: int = 6) -> list[int]:
+    """One deterministic gzip member, level 0..9 (-1 means 6); readable by gunzip."""
+    return gzip_compress_level(data, level)
+
+
+# ---------------------------------------------------------------- xxh32
+
+def xxh32(data: list[int], start: int, end: int) -> int:
+    """XXH32 (seed 0) of data[start:end]."""
+    p1: u32 = u32(2654435761)
+    p2: u32 = u32(2246822519)
+    p3: u32 = u32(3266489917)
+    p4: u32 = u32(668265263)
+    p5: u32 = u32(374761393)
+    n: int = end - start
+    i: int = start
+    h: u32 = p5
+    if n >= 16:
+        v1: u32 = u32(0).wrapping_add(p1).wrapping_add(p2)
+        v2: u32 = p2
+        v3: u32 = u32(0)
+        v4: u32 = u32(0).wrapping_sub(p1)
+        lim: int = end - 16
+        while i <= lim:
+            w1: u32 = u32(data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24))
+            w2: u32 = u32(data[i + 4] | (data[i + 5] << 8) | (data[i + 6] << 16) | (data[i + 7] << 24))
+            w3: u32 = u32(data[i + 8] | (data[i + 9] << 8) | (data[i + 10] << 16) | (data[i + 11] << 24))
+            w4: u32 = u32(data[i + 12] | (data[i + 13] << 8) | (data[i + 14] << 16) | (data[i + 15] << 24))
+            v1 = v1.wrapping_add(w1.wrapping_mul(p2)).rotate_left(13).wrapping_mul(p1)
+            v2 = v2.wrapping_add(w2.wrapping_mul(p2)).rotate_left(13).wrapping_mul(p1)
+            v3 = v3.wrapping_add(w3.wrapping_mul(p2)).rotate_left(13).wrapping_mul(p1)
+            v4 = v4.wrapping_add(w4.wrapping_mul(p2)).rotate_left(13).wrapping_mul(p1)
+            i += 16
+        h = v1.rotate_left(1).wrapping_add(v2.rotate_left(7)).wrapping_add(v3.rotate_left(12)).wrapping_add(v4.rotate_left(18))
+    h = h.wrapping_add(u32(n & 4294967295))
+    while i + 4 <= end:
+        w: u32 = u32(data[i] | (data[i + 1] << 8) | (data[i + 2] << 16) | (data[i + 3] << 24))
+        h = h.wrapping_add(w.wrapping_mul(p3)).rotate_left(17).wrapping_mul(p4)
+        i += 4
+    while i < end:
+        h = h.wrapping_add(u32(data[i]).wrapping_mul(p5)).rotate_left(11).wrapping_mul(p1)
+        i += 1
+    h = (h ^ (h >> 15)).wrapping_mul(p2)
+    h = (h ^ (h >> 13)).wrapping_mul(p3)
+    return int(h ^ (h >> 16))
+
+
+# ---------------------------------------------------------------- lz4 block
+
+def lz4_block_decode(src: list[int], pos: int, end: int, out: list[int], base: int, max_total: int) -> None:
+    """Decode one raw LZ4 block src[pos:end], appending to out.
+
+    Offsets may reach back to out[base]; len(out) never exceeds max_total.
+    Raises ValueError on malformed input.
+    """
+    p: int = pos
+    token: int = 0
+    lit: int = 0
+    ml: int = 0
+    off: int = 0
+    b: int = 0
+    stop: int = 0
+    s: int = 0
+    k: int = 0
+    while p < end:
+        token = src[p]
+        p += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                if p >= end:
+                    raise ValueError("lz4: truncated literal length")
+                b = src[p]
+                p += 1
+                lit += b
+                if b != 255:
+                    break
+        stop = p + lit
+        if stop > end:
+            raise ValueError("lz4: literal overrun")
+        if len(out) + lit > max_total:
+            raise ValueError("lz4: output limit exceeded")
+        if lit > 0:
+            out.extend(src[p:stop])
+        p = stop
+        if p >= end:
+            return
+        if p + 2 > end:
+            raise ValueError("lz4: missing match offset")
+        off = src[p] | (src[p + 1] << 8)
+        p += 2
+        if off == 0 or off > len(out) - base:
+            raise ValueError("lz4: invalid match offset")
+        ml = token & 15
+        if ml == 15:
+            while True:
+                if p >= end:
+                    raise ValueError("lz4: truncated match length")
+                b = src[p]
+                p += 1
+                ml += b
+                if b != 255:
+                    break
+        ml += 4
+        if len(out) + ml > max_total:
+            raise ValueError("lz4: output limit exceeded")
+        s = len(out) - off
+        if off >= ml:
+            out.extend(out[s:s + ml])
+        elif off == 1:
+            out.extend([out[s]] * ml)
+        else:
+            k = 0
+            while k < ml:
+                out.append(out[s + k])
+                k += 1
+
+
+def lz4_block_encode(src: list[int], start: int, end: int, level: int, out: list[int]) -> None:
+    """Encode src[start:end] as one raw LZ4 block appended to out.
+
+    level 1 is a fast greedy scan; 2..12 search a hash chain (deeper with level).
+    The block obeys the format end rules (last 5 bytes literal, last match
+    starts 12+ bytes before the end), so any LZ4 decoder accepts it.
+    """
+    n: int = end - start
+    anchor: int = start
+    if n >= 13:
+        depth: int = 1
+        if level > 1:
+            depth = 4
+            k: int = level
+            while k > 2 and depth < 256:
+                depth = depth * 2
+                k -= 1
+        head: list[int] = [-1] * 65536
+        chain: list[int] = []
+        if depth > 1:
+            chain = [-1] * 65536
+        mflimit: int = end - 12
+        mlimit: int = end - 5
+        i: int = start
+        v: int = 0
+        h: int = 0
+        cand: int = 0
+        steps: int = 0
+        best: int = 0
+        bestpos: int = 0
+        l: int = 0
+        lit: int = 0
+        mcode: int = 0
+        tok: int = 0
+        left: int = 0
+        off: int = 0
+        skip: int = 0
+        j: int = 0
+        nxt: int = 0
+        while i < mflimit:
+            v = src[i] | (src[i + 1] << 8) | (src[i + 2] << 16) | (src[i + 3] << 24)
+            h = (((v ^ (v >> 15)) * 40503) >> 4) & 65535
+            cand = head[h]
+            head[h] = i
+            if depth > 1:
+                chain[i & 65535] = cand
+            best = 0
+            bestpos = -1
+            steps = depth
+            while cand >= start and i - cand <= 65535 and steps > 0:
+                if src[cand + best] == src[i + best] and src[cand] == src[i] and src[cand + 1] == src[i + 1] and src[cand + 2] == src[i + 2] and src[cand + 3] == src[i + 3]:
+                    l = 4
+                    while i + l < mlimit and src[cand + l] == src[i + l]:
+                        l += 1
+                    if l > best:
+                        best = l
+                        bestpos = cand
+                        if i + l >= mlimit:
+                            break
+                if depth == 1:
+                    break
+                nxt = chain[cand & 65535]
+                if nxt >= cand:
+                    break
+                cand = nxt
+                steps -= 1
+            if bestpos < 0 or best < 4:
+                if depth == 1:
+                    skip = 1 + ((i - anchor) >> 6)
+                    i += skip
+                else:
+                    i += 1
+                continue
+            lit = i - anchor
+            mcode = best - 4
+            tok = 0
+            if lit >= 15:
+                tok = 240
+            else:
+                tok = lit << 4
+            if mcode >= 15:
+                tok = tok | 15
+            else:
+                tok = tok | mcode
+            out.append(tok)
+            if lit >= 15:
+                left = lit - 15
+                while left >= 255:
+                    out.append(255)
+                    left -= 255
+                out.append(left)
+            if lit > 0:
+                out.extend(src[anchor:i])
+            off = i - bestpos
+            out.append(off & 255)
+            out.append((off >> 8) & 255)
+            if mcode >= 15:
+                left = mcode - 15
+                while left >= 255:
+                    out.append(255)
+                    left -= 255
+                out.append(left)
+            if depth > 1:
+                j = i + 1
+                nxt = i + best
+                if nxt > mflimit:
+                    nxt = mflimit
+                while j < nxt:
+                    v = src[j] | (src[j + 1] << 8) | (src[j + 2] << 16) | (src[j + 3] << 24)
+                    h = (((v ^ (v >> 15)) * 40503) >> 4) & 65535
+                    chain[j & 65535] = head[h]
+                    head[h] = j
+                    j += 1
+            i += best
+            anchor = i
+    lit2: int = end - anchor
+    tok2: int = 240
+    if lit2 < 15:
+        tok2 = lit2 << 4
+    out.append(tok2)
+    if lit2 >= 15:
+        left2: int = lit2 - 15
+        while left2 >= 255:
+            out.append(255)
+            left2 -= 255
+        out.append(left2)
+    if lit2 > 0:
+        out.extend(src[anchor:end])
+
+
+def lz4_block_decompress(data: list[int], max_output: int = DEFAULT_MAX_OUTPUT) -> list[int]:
+    """Decode a raw LZ4 block."""
+    _check_bytes(data)
+    out: list[int] = []
+    lz4_block_decode(data, 0, len(data), out, 0, max_output)
+    return out
+
+
+def lz4_block_compress(data: list[int], level: int = 1) -> list[int]:
+    """Encode a raw LZ4 block."""
+    _check_bytes(data)
+    out: list[int] = []
+    lz4_block_encode(data, 0, len(data), level, out)
+    return out
+
+
+# ---------------------------------------------------------------- lz4 legacy
+
+def lz4_legacy_decompress(data: list[int], max_output: int = DEFAULT_MAX_OUTPUT) -> list[int]:
+    """Decode the LZ4 legacy format (magic 0x184C2102, blocks of up to 8 MiB).
+
+    A repeated magic between blocks and zero padding at the end are accepted.
+    """
+    n: int = len(data)
+    if n < 4 or data[0] != 2 or data[1] != 33 or data[2] != 76 or data[3] != 24:
+        raise ValueError("lz4 legacy: bad magic")
+    _check_bytes(data)
+    out: list[int] = []
+    p: int = 4
+    sz: int = 0
+    first: int = 0
+    while p < n:
+        if n - p < 4:
+            for q in range(p, n):
+                if data[q] != 0:
+                    raise ValueError("lz4 legacy: truncated block header")
+            return out
+        sz = _u32le(data, p)
+        if sz == 407642370:
+            p += 4
+            continue
+        if sz == 0:
+            for q in range(p, n):
+                if data[q] != 0:
+                    raise ValueError("lz4 legacy: data after zero block size")
+            return out
+        p += 4
+        if sz > n - p:
+            raise ValueError("lz4 legacy: truncated block")
+        if sz > 8421520:
+            raise ValueError("lz4 legacy: block too large")
+        first = len(out)
+        lz4_block_decode(data, p, p + sz, out, first, max_output)
+        if len(out) - first > LEGACY_BLOCK:
+            raise ValueError("lz4 legacy: block expands beyond 8 MiB")
+        p += sz
+    return out
+
+
+def lz4_legacy_compress(data: list[int], level: int = 1) -> list[int]:
+    """Encode the LZ4 legacy format (Linux kernel and Android ramdisk compatible)."""
+    _check_bytes(data)
+    out: list[int] = [2, 33, 76, 24]
+    p: int = 0
+    n: int = len(data)
+    blk: list[int] = []
+    take: int = 0
+    while p < n:
+        take = n - p
+        if take > LEGACY_BLOCK:
+            take = LEGACY_BLOCK
+        blk = []
+        lz4_block_encode(data, p, p + take, level, blk)
+        _put_u32le(out, len(blk))
+        out.extend(blk)
+        p += take
+    return out
+
+
+# ---------------------------------------------------------------- lz4 frame
+
+def lz4_frame_decompress(data: list[int], max_output: int = DEFAULT_MAX_OUTPUT) -> list[int]:
+    """Decode one or more LZ4 frames (and skip skippable frames).
+
+    Honours block independence, block and content checksums (verified), and the
+    content size field (verified). A dictionary id raises ValueError. Zero
+    padding after the last frame is accepted.
+    """
+    n: int = len(data)
+    _check_bytes(data)
+    out: list[int] = []
+    p: int = 0
+    frames: int = 0
+    flg: int = 0
+    bd: int = 0
+    hp: int = 0
+    csize: int = -1
+    bmax: int = 0
+    indep: bool = False
+    bcheck: bool = False
+    ccheck: bool = False
+    fstart: int = 0
+    bs: int = 0
+    stored: bool = False
+    base: int = 0
+    while p < n:
+        if n - p < 4:
+            for q in range(p, n):
+                if data[q] != 0:
+                    raise ValueError("lz4 frame: truncated")
+            break
+        if data[p + 1] == 42 and data[p + 2] == 77 and data[p + 3] == 24 and data[p] >= 80 and data[p] <= 95:
+            if n - p < 8:
+                raise ValueError("lz4 frame: truncated skippable frame")
+            bs = _u32le(data, p + 4)
+            if bs > n - p - 8:
+                raise ValueError("lz4 frame: truncated skippable frame")
+            p += 8 + bs
+            frames += 1
+            continue
+        if data[p] != 4 or data[p + 1] != 34 or data[p + 2] != 77 or data[p + 3] != 24:
+            zero: bool = True
+            for q in range(p, n):
+                if data[q] != 0:
+                    zero = False
+                    break
+            if zero and frames > 0:
+                break
+            raise ValueError("lz4 frame: bad magic")
+        hp = p + 4
+        if hp + 3 > n:
+            raise ValueError("lz4 frame: truncated header")
+        flg = data[hp]
+        bd = data[hp + 1]
+        if (flg >> 6) != 1 or (flg & 2) != 0 or (bd & 143) != 0:
+            raise ValueError("lz4 frame: unsupported flags")
+        bmax = (bd >> 4) & 7
+        if bmax < 4:
+            raise ValueError("lz4 frame: invalid block size id")
+        indep = (flg & 32) != 0
+        bcheck = (flg & 16) != 0
+        ccheck = (flg & 4) != 0
+        if (flg & 1) != 0:
+            raise ValueError("lz4 frame: dictionary id not supported")
+        hlen: int = 2
+        csize = -1
+        if (flg & 8) != 0:
+            hlen += 8
+            if hp + hlen + 1 > n:
+                raise ValueError("lz4 frame: truncated header")
+            csize = _u32le(data, hp + 2) | (_u32le(data, hp + 6) << 32)
+        if hp + hlen + 1 > n:
+            raise ValueError("lz4 frame: truncated header")
+        if ((xxh32(data, hp, hp + hlen) >> 8) & 255) != data[hp + hlen]:
+            raise ValueError("lz4 frame: header checksum mismatch")
+        p = hp + hlen + 1
+        fstart = len(out)
+        while True:
+            if p + 4 > n:
+                raise ValueError("lz4 frame: truncated block header")
+            bs = _u32le(data, p)
+            p += 4
+            if bs == 0:
+                break
+            stored = (bs & 2147483648) != 0
+            bs = bs & 2147483647
+            if bs > n - p:
+                raise ValueError("lz4 frame: truncated block")
+            if bs > (1 << (8 + 2 * bmax)):
+                raise ValueError("lz4 frame: block too large")
+            if indep:
+                base = len(out)
+            else:
+                base = fstart
+            if stored:
+                if len(out) + bs > max_output:
+                    raise ValueError("lz4: output limit exceeded")
+                out.extend(data[p:p + bs])
+            else:
+                lz4_block_decode(data, p, p + bs, out, base, max_output)
+            if bcheck:
+                if p + bs + 4 > n:
+                    raise ValueError("lz4 frame: truncated block checksum")
+                if xxh32(data, p, p + bs) != _u32le(data, p + bs):
+                    raise ValueError("lz4 frame: block checksum mismatch")
+                p += 4
+            p += bs
+        if ccheck:
+            if p + 4 > n:
+                raise ValueError("lz4 frame: truncated content checksum")
+            if xxh32(out, fstart, len(out)) != _u32le(data, p):
+                raise ValueError("lz4 frame: content checksum mismatch")
+            p += 4
+        if csize >= 0 and csize != len(out) - fstart:
+            raise ValueError("lz4 frame: content size mismatch")
+        frames += 1
+    if frames == 0:
+        raise ValueError("lz4 frame: bad magic")
+    return out
+
+
+def lz4_frame_compress(data: list[int], level: int = 1) -> list[int]:
+    """Encode one LZ4 frame: independent 4 MiB blocks, content size and content checksum."""
+    _check_bytes(data)
+    n: int = len(data)
+    flg: int = 108
+    bd: int = 112
+    out: list[int] = [4, 34, 77, 24, flg, bd]
+    _put_u32le(out, n)
+    _put_u32le(out, 0)
+    out.append((xxh32(out, 4, 14) >> 8) & 255)
+    p: int = 0
+    take: int = 0
+    blk: list[int] = []
+    while p < n:
+        take = n - p
+        if take > 4194304:
+            take = 4194304
+        blk = []
+        lz4_block_encode(data, p, p + take, level, blk)
+        if len(blk) >= take:
+            _put_u32le(out, take | 2147483648)
+            out.extend(data[p:p + take])
+        else:
+            _put_u32le(out, len(blk))
+            out.extend(blk)
+        p += take
+    _put_u32le(out, 0)
+    _put_u32le(out, xxh32(data, 0, n))
+    return out
+
+
+# ---------------------------------------------------------------- front door
+
+def decompress_detect(data: list[int], max_output: int = DEFAULT_MAX_OUTPUT) -> tuple[str, list[int]]:
+    """Detect the format and decompress; an uncompressed cpio is returned as is.
+
+    Returns (format name, bytes). xz, bzip2, lzma, zstd and unknown data raise
+    ValueError naming the format (they are not implemented here).
+    """
+    fmt: str = detect(data)
+    if fmt == FMT_GZIP:
+        return fmt, gzip_decompress(data, max_output)
+    if fmt == FMT_LZ4_LEGACY:
+        return fmt, lz4_legacy_decompress(data, max_output)
+    if fmt == FMT_LZ4_FRAME:
+        return fmt, lz4_frame_decompress(data, max_output)
+    if fmt == FMT_CPIO:
+        _check_bytes(data)
+        return fmt, data[:]
+    raise ValueError("ramdisk_codec: unsupported format: " + fmt)
+
+
+def decompress_auto(data: list[int], max_output: int = DEFAULT_MAX_OUTPUT) -> list[int]:
+    """Decompress gzip, lz4 legacy or lz4 frame data, choosing by magic."""
+    fmt: str = ""
+    out: list[int] = []
+    fmt, out = decompress_detect(data, max_output)
+    return out
+
+
+def compress(data: list[int], fmt: str, level: int = 6) -> list[int]:
+    """Compress with fmt: "gzip" (level 0..9), "lz4_legacy" or "lz4_frame" (level 1..12)."""
+    if fmt == FMT_GZIP:
+        return gzip_compress(data, level)
+    lv: int = level
+    if lv < 1:
+        lv = 1
+    if lv > 12:
+        lv = 12
+    if fmt == FMT_LZ4_LEGACY:
+        return lz4_legacy_compress(data, lv)
+    if fmt == FMT_LZ4_FRAME:
+        return lz4_frame_compress(data, lv)
+    raise ValueError("ramdisk_codec: cannot compress as: " + fmt)

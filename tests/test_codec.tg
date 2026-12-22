@@ -1,0 +1,326 @@
+import tigrfs_windows as fs
+from ramdisk_codec import detect, xxh32, decompress_auto, decompress_detect, compress
+from ramdisk_codec import gzip_decompress, gzip_compress
+from ramdisk_codec import lz4_block_compress, lz4_block_decompress
+from ramdisk_codec import lz4_legacy_compress, lz4_legacy_decompress
+from ramdisk_codec import lz4_frame_compress, lz4_frame_decompress
+from ramdisk_codec.files import detect_file, decompress_file, compress_file
+import lz4 as ref_lz4
+
+FIX: str = "work\\fixtures\\"
+passed: int = 0
+failed: int = 0
+seed: int = 12345
+
+
+def ok(v: bool, name: str) -> None:
+    global passed, failed
+    if v:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL " + name)
+
+
+def rnd() -> int:
+    global seed
+    seed = (seed * 1103515245 + 12345) & 2147483647
+    return seed >> 8
+
+
+def gen_random(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(rnd() & 255)
+    return out
+
+
+def gen_text(n: int) -> list[int]:
+    words: list[str] = ["init", "service", "on", "boot", "class", "main", "user", "root", "group", "system", "setprop", "write", "/sys/devices", "mount", "ext4", "chmod", "0660", "trigger", "late-fs", "exec", " ", "\n"]
+    out: list[int] = []
+    while len(out) < n:
+        w: str = words[rnd() % len(words)]
+        for ch in w:
+            out.append(ord(ch))
+        out.append(32)
+    return out[0:n]
+
+
+def gen_mixed(n: int) -> list[int]:
+    out: list[int] = []
+    while len(out) < n:
+        k: int = rnd() % 4
+        if k == 0 or len(out) < 100:
+            for i in range(rnd() % 300):
+                out.append(rnd() & 255)
+        elif k == 1:
+            b: int = rnd() & 255
+            for i in range(rnd() % 600):
+                out.append(b)
+        else:
+            s: int = rnd() % len(out)
+            ln: int = 4 + rnd() % 400
+            for i in range(ln):
+                out.append(out[s + i] if s + i < len(out) else 0)
+    return out[0:n]
+
+
+def zeros(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(0)
+    return out
+
+
+def bytes_of(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def gz_fails(d: list[int]) -> bool:
+    try:
+        gzip_decompress(d)
+        return False
+    except ValueError as e:
+        return True
+
+
+def lg_fails(d: list[int]) -> bool:
+    try:
+        lz4_legacy_decompress(d)
+        return False
+    except ValueError as e:
+        return True
+
+
+def fr_fails(d: list[int]) -> bool:
+    try:
+        lz4_frame_decompress(d)
+        return False
+    except ValueError as e:
+        return True
+
+
+def bl_fails(d: list[int]) -> bool:
+    try:
+        lz4_block_decompress(d)
+        return False
+    except ValueError as e:
+        return True
+
+
+def auto_fails(d: list[int]) -> bool:
+    try:
+        decompress_auto(d)
+        return False
+    except ValueError as e:
+        return True
+
+
+def flip(d: list[int], i: int) -> list[int]:
+    c: list[int] = d[:]
+    c[i] = c[i] ^ 85
+    return c
+
+
+def test_detect() -> None:
+    ok(detect([31, 139, 8, 0]) == "gzip", "detect gzip")
+    ok(detect([2, 33, 76, 24, 1]) == "lz4_legacy", "detect legacy")
+    ok(detect([4, 34, 77, 24]) == "lz4_frame", "detect frame")
+    ok(detect([80, 42, 77, 24]) == "lz4_frame", "detect skippable")
+    ok(detect([253, 55, 122, 88, 90, 0]) == "xz", "detect xz")
+    ok(detect(bytes_of("BZh91AY")) == "bzip2", "detect bzip2")
+    ok(detect([40, 181, 47, 253, 0]) == "zstd", "detect zstd")
+    ok(detect([93, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == "lzma", "detect lzma")
+    ok(detect(bytes_of("070701abc")) == "cpio", "detect cpio")
+    ok(detect(bytes_of("070702abc")) == "cpio", "detect cpio crc")
+    ok(detect([]) == "unknown", "detect empty")
+    ok(detect([1, 2, 3]) == "unknown", "detect unknown")
+    ok(auto_fails([253, 55, 122, 88, 90, 0, 0]), "auto xz unsupported")
+    ok(auto_fails([1, 2, 3, 4]), "auto unknown")
+    c: list[int] = bytes_of("070701" + "0000000000000000")
+    ok(decompress_auto(c) == c, "auto cpio passthrough")
+
+
+def test_xxh32() -> None:
+    ok(xxh32([], 0, 0) == 46947589, "xxh32 empty")
+    ok(xxh32(bytes_of("a"), 0, 1) == 1426945110, "xxh32 a")
+    ok(xxh32(bytes_of("abc"), 0, 3) == 852579327, "xxh32 abc")
+    long: list[int] = bytes_of("Nobody inspects the spammish repetition")
+    ok(xxh32(long, 0, len(long)) == 3794352943, "xxh32 long (>=16 bytes)")
+
+
+def test_vectors() -> None:
+    exp: list[int] = bytes_of("abcdefghabcdefghabcdxyzwv")
+    blk: list[int] = [136] + bytes_of("abcdefgh") + [8, 0, 80] + bytes_of("xyzwv")
+    ok(lz4_block_decompress(blk) == exp, "block vector")
+    ok(ref_lz4.block_decompress(blk) == exp, "block vector (tigr_lz4)")
+    # legacy: magic + [size][block] ; and padded with zeros, and repeated magic
+    leg: list[int] = [2, 33, 76, 24, len(blk), 0, 0, 0] + blk
+    ok(lz4_legacy_decompress(leg) == exp, "legacy vector")
+    ok(lz4_legacy_decompress(leg + zeros(100)) == exp, "legacy zero padded")
+    ok(lz4_legacy_decompress(leg + [2, 33, 76, 24, len(blk), 0, 0, 0] + blk) == exp + exp, "legacy 2 blocks with magic")
+    ok(decompress_auto(leg) == exp, "auto legacy")
+    ok(lg_fails(leg + [1, 2, 3, 4, 5]), "legacy garbage tail")
+    ok(lg_fails(leg[0:len(leg) - 2]), "legacy truncated")
+    ok(lg_fails([2, 33, 76]), "legacy short")
+    # empty frame with content checksum (known bytes from the format spec)
+    ef: list[int] = [4, 34, 77, 24, 100, 64, 167, 0, 0, 0, 0, 5, 93, 204, 2]
+    ok(lz4_frame_decompress(ef) == [], "empty frame vector")
+    ok(len(lz4_frame_compress([])) > 0 and lz4_frame_decompress(lz4_frame_compress([])) == [], "empty frame round trip")
+    # one-block frame: flags 0x60 (indep, no checksum), bd 0x40, header check from xxh32
+    fl: list[int] = [96, 64]
+    hc: int = (xxh32(fl, 0, 2) >> 8) & 255
+    fr: list[int] = [4, 34, 77, 24, 96, 64, hc, len(blk), 0, 0, 0] + blk + [0, 0, 0, 0]
+    ok(lz4_frame_decompress(fr) == exp, "frame vector")
+    ok(ref_lz4.frame_decompress(fr) == exp, "frame vector (tigr_lz4)")
+    ok(decompress_auto(fr) == exp, "auto frame")
+    sk: list[int] = [80, 42, 77, 24, 3, 0, 0, 0, 9, 9, 9]
+    ok(lz4_frame_decompress(sk + fr + fr) == exp + exp, "skippable + 2 frames")
+    ok(fr_fails(flip(fr, 6)), "frame header checksum")
+    ok(fr_fails(fr[0:len(fr) - 1]), "frame truncated")
+    ok(fr_fails([4, 34, 77, 24, 96, 64]), "frame header truncated")
+    # stored block
+    st: list[int] = [4, 34, 77, 24, 96, 64, hc, 3, 0, 0, 128, 7, 8, 9, 0, 0, 0, 0]
+    ok(lz4_frame_decompress(st) == [7, 8, 9], "frame stored block")
+    # linked blocks (flag 0x40): second block refers into the first one
+    fl2: list[int] = [64, 64]
+    hc2: int = (xxh32(fl2, 0, 2) >> 8) & 255
+    b1: list[int] = [128] + bytes_of("abcdefgh")
+    b2: list[int] = [0, 8, 0]
+    linked: list[int] = [4, 34, 77, 24, 64, 64, hc2, 9, 0, 0, 0] + b1 + [3, 0, 0, 0] + b2 + [0, 0, 0, 0]
+    ok(lz4_frame_decompress(linked) == bytes_of("abcdefghabcd"), "linked blocks")
+    hc3: int = (xxh32([96, 64], 0, 2) >> 8) & 255
+    indep: list[int] = [4, 34, 77, 24, 96, 64, hc3, 9, 0, 0, 0] + b1 + [3, 0, 0, 0] + b2 + [0, 0, 0, 0]
+    ok(fr_fails(indep), "independent block cannot reach previous block")
+    ok(fr_fails([4, 34, 77, 24, 64, 64, hc2, 5, 0, 0, 0, 16, 120, 8, 0, 0, 0, 0, 0, 0]), "frame match before start")
+    # block errors
+    ok(bl_fails([240]), "block truncated literal length")
+    ok(bl_fails([16, 1, 1]), "block missing offset")
+    ok(bl_fails([16, 65, 0, 0, 0]), "block zero offset")
+    ok(bl_fails([16, 65, 9, 0, 0]), "block offset too far")
+
+
+def check_block(d: list[int], level: int, name: str) -> None:
+    b: list[int] = lz4_block_compress(d, level)
+    ok(lz4_block_decompress(b) == d, name + " block rt L" + str(level))
+    ok(ref_lz4.block_decompress(b) == d, name + " block decoded by tigr_lz4 L" + str(level))
+    if len(d) > 0:
+        ok(lz4_block_decompress(ref_lz4.block_compress(d)) == d, name + " tigr_lz4 block decoded by us")
+
+
+def test_roundtrips() -> None:
+    sizes: list[int] = [0, 1, 4, 11, 12, 13, 14, 17, 100, 4096, 70000]
+    for sz in sizes:
+        d: list[int] = gen_mixed(sz)
+        for lv in [1, 2, 6, 12]:
+            check_block(d, lv, "mixed" + str(sz))
+        ok(lz4_legacy_decompress(lz4_legacy_compress(d)) == d, "legacy rt mixed" + str(sz))
+        ok(lz4_frame_decompress(lz4_frame_compress(d)) == d, "frame rt mixed" + str(sz))
+        ok(gzip_decompress(gzip_compress(d)) == d, "gzip rt mixed" + str(sz))
+    t: list[int] = gen_text(300000)
+    r: list[int] = gen_random(100000)
+    z: list[int] = zeros(200000)
+    for lv in [1, 6, 9]:
+        ok(lz4_legacy_decompress(lz4_legacy_compress(t, lv)) == t, "legacy text L" + str(lv))
+        ok(lz4_frame_decompress(lz4_frame_compress(t, lv)) == t, "frame text L" + str(lv))
+        ok(lz4_frame_decompress(lz4_frame_compress(r, lv)) == r, "frame random L" + str(lv))
+        ok(lz4_legacy_decompress(lz4_legacy_compress(r, lv)) == r, "legacy random L" + str(lv))
+        ok(lz4_legacy_decompress(lz4_legacy_compress(z, lv)) == z, "legacy zeros L" + str(lv))
+    ok(len(lz4_legacy_compress(t, 6)) < len(t) // 2, "lz4 compresses text")
+    ok(len(lz4_legacy_compress(z, 1)) < 2000, "lz4 compresses zeros")
+    ok(len(lz4_legacy_compress(t, 9)) <= len(lz4_legacy_compress(t, 1)), "higher level not worse")
+    for lv in [0, 1, 6, 9]:
+        ok(gzip_decompress(gzip_compress(t, lv)) == t, "gzip text L" + str(lv))
+        ok(decompress_auto(compress(t, "gzip", lv)) == t, "compress/auto gzip L" + str(lv))
+    ok(decompress_auto(compress(t, "lz4_legacy", 3)) == t, "compress/auto legacy")
+    ok(decompress_auto(compress(t, "lz4_frame", 3)) == t, "compress/auto frame")
+    ok(auto_fails(compress(t, "gzip", 6)[0:100]), "auto truncated gzip")
+    # corruption
+    lg: list[int] = lz4_legacy_compress(t, 1)
+    ok(lg_fails(lg[0:len(lg) // 2]), "legacy half truncated")
+    fr: list[int] = lz4_frame_compress(t, 1)
+    ok(fr_fails(flip(fr, len(fr) - 1)), "frame content checksum")
+    ok(fr_fails(flip(fr, 20)) or lz4_frame_decompress(flip(fr, 20)) != t, "frame data flip detected")
+    ok(fr_fails(fr[0:len(fr) - 4]), "frame no content checksum")
+    g: list[int] = gzip_compress(t, 6)
+    ok(gz_fails(flip(g, len(g) - 8)), "gzip crc")
+    ok(gz_fails(flip(g, len(g) - 2)), "gzip isize")
+    ok(gz_fails(g[0:len(g) - 3]), "gzip truncated")
+    ok(gz_fails(g + [1, 2, 3, 4]), "gzip trailing garbage")
+    ok(gzip_decompress(g + zeros(300)) == t, "gzip zero padding")
+    ok(gzip_decompress(g + g) == t + t, "gzip two members")
+    ok(gz_fails([]), "gzip empty")
+
+
+def test_big() -> None:
+    d: list[int] = gen_mixed(9000000)
+    lg: list[int] = lz4_legacy_compress(d, 1)
+    ok(lz4_legacy_decompress(lg) == d, "legacy 9 MB (2 blocks)")
+    fr: list[int] = lz4_frame_compress(d, 1)
+    ok(lz4_frame_decompress(fr) == d, "frame 9 MB (3 blocks)")
+    ok(lg_limit(lg), "legacy output limit")
+
+
+def lg_limit(lg: list[int]) -> bool:
+    try:
+        lz4_legacy_decompress(lg, 1000000)
+        return False
+    except ValueError as e:
+        return True
+
+
+def test_fixtures() -> None:
+    raw: list[int] = fs.read_file(FIX + "text.raw")
+    ok(gzip_decompress(fs.read_file(FIX + "text.gz")) == raw, "GZipStream text.gz")
+    ok(gzip_decompress(fs.read_file(FIX + "multi.gz")) == fs.read_file(FIX + "multi.raw"), "two members")
+    ok(gzip_decompress(fs.read_file(FIX + "flags.gz")) == raw[0:5000], "FEXTRA FNAME FCOMMENT FHCRC")
+    ok(gzip_decompress(fs.read_file(FIX + "padded.gz")) == raw, "zero padded")
+    ok(gz_fails(fs.read_file(FIX + "badcrc.gz")), "badcrc.gz")
+    ok(gz_fails(fs.read_file(FIX + "trunc.gz")), "trunc.gz")
+    ok(gz_fails(fs.read_file(FIX + "badhcrc.gz")), "bad header crc")
+    ok(detect_file(FIX + "text.gz") == "gzip", "detect_file gzip")
+    for lv in [1, 6, 9]:
+        fs.write_file(FIX + "mine_text_" + str(lv) + ".gz", gzip_compress(raw, lv))
+    fs.write_file(FIX + "mine_text.lz4l", lz4_legacy_compress(raw, 1))
+    models: list[str] = ["G950", "G960", "G965"]
+    for m in models:
+        rdp: str = FIX + "real_" + m + ".rd"
+        if not fs.exists(rdp):
+            print("skip real " + m)
+            continue
+        rd: list[int] = fs.read_file(rdp)
+        cp: list[int] = fs.read_file(FIX + "real_" + m + ".cpio")
+        fmt: str = ""
+        out: list[int] = []
+        fmt, out = decompress_detect(rd)
+        ok(out == cp, "real ramdisk " + m + " matches GZipStream (" + fmt + ")")
+        ok(detect(cp) == "cpio", "real cpio magic " + m)
+        for lv in [6, 9]:
+            g: list[int] = compress(cp, "gzip", lv)
+            fs.write_file(FIX + "mine_" + m + "_" + str(lv) + ".gz", g)
+            ok(gzip_decompress(g) == cp, "real " + m + " gzip rt L" + str(lv))
+        ok(lz4_legacy_decompress(lz4_legacy_compress(cp, 4)) == cp, "real " + m + " lz4 legacy rt")
+        ok(lz4_frame_decompress(lz4_frame_compress(cp, 4)) == cp, "real " + m + " lz4 frame rt")
+        fs.write_file(FIX + "mine_" + m + ".lz4l", lz4_legacy_compress(cp, 4))
+        ok(decompress_file(rdp, FIX + "file_" + m + ".out") == fmt, "decompress_file " + m)
+        ok(fs.read_file(FIX + "file_" + m + ".out") == cp, "decompress_file content " + m)
+        ok(compress_file(FIX + "file_" + m + ".out", FIX + "file_" + m + ".lz4", "lz4_frame", 4) > 0, "compress_file " + m)
+        ok(detect_file(FIX + "file_" + m + ".lz4") == "lz4_frame", "detect_file lz4 " + m)
+
+
+def main() -> None:
+    test_detect()
+    test_xxh32()
+    test_vectors()
+    test_roundtrips()
+    test_big()
+    test_fixtures()
+    print("passed", passed, "failed", failed)
+    if failed > 0:
+        raise ValueError("tests failed")
+
+
+main()

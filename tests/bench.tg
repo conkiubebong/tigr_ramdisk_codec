@@ -1,0 +1,27 @@
+import tigrfs_windows as fs
+from ramdisk_codec import gzip_compress, gzip_decompress, lz4_legacy_compress, lz4_legacy_decompress, lz4_frame_compress, lz4_frame_decompress
+import time
+
+def main() -> None:
+    cp: list[int] = fs.read_file("work\\bench.cpio")
+    print("size", len(cp))
+    t0: float = time.monotonic()
+    g: list[int] = gzip_compress(cp, 6)
+    t1: float = time.monotonic()
+    print("gzip6 comp s", t1 - t0, "->", len(g))
+    d: list[int] = gzip_decompress(g)
+    t2: float = time.monotonic()
+    print("gzip dec s", t2 - t1, d == cp)
+    l: list[int] = lz4_legacy_compress(cp, 1)
+    t3: float = time.monotonic()
+    print("lz4 L1 comp s", t3 - t2, "->", len(l))
+    d = lz4_legacy_decompress(l)
+    t4: float = time.monotonic()
+    print("lz4 dec s", t4 - t3, d == cp)
+    l = lz4_frame_compress(cp, 6)
+    t5: float = time.monotonic()
+    print("lz4 frame L6 comp s", t5 - t4, "->", len(l))
+    d = lz4_frame_decompress(l)
+    print("lz4 frame dec s", time.monotonic() - t5, d == cp)
+
+main()

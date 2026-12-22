@@ -1,0 +1,36 @@
+"""File helpers for ramdisk_codec (Windows build: uses tigrfs_windows).
+
+detect_file reads only the first bytes; decompress_file and compress_file read the
+whole source into memory (a ramdisk is a few MB to some tens of MB).
+"""
+
+import tigrfs_windows as fs
+from ramdisk_codec import detect, decompress_detect, compress
+
+
+def detect_file(path: str) -> str:
+    """Format name of a file (see ramdisk_codec.detect), reading only its first 16 bytes."""
+    size: int = fs.file_size(path)
+    n: int = 16
+    if size < n:
+        n = size
+    head: list[int] = fs.read_range(path, 0, n)
+    return detect(head)
+
+
+def decompress_file(src: str, dst: str, max_output: int = 1073741824) -> str:
+    """Decompress src into dst and return the detected format name."""
+    data: list[int] = fs.read_file(src)
+    fmt: str = ""
+    out: list[int] = []
+    fmt, out = decompress_detect(data, max_output)
+    fs.write_file(dst, out)
+    return fmt
+
+
+def compress_file(src: str, dst: str, fmt: str, level: int = 6) -> int:
+    """Compress src into dst as fmt ("gzip", "lz4_legacy", "lz4_frame"); returns the output size."""
+    data: list[int] = fs.read_file(src)
+    out: list[int] = compress(data, fmt, level)
+    fs.write_file(dst, out)
+    return len(out)
