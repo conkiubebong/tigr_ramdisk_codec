@@ -5,7 +5,7 @@
 param(
     [string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }),
     [string[]]$Models = @('G950', 'G960', 'G965'),
-    [string]$ReleaseModels = 'E:\github\AOSP_16_R2\AOSP_16_R2\release_model'
+    [string]$ReleaseModels = $(if ($env:RAMDISK_RELEASE_MODELS) { $env:RAMDISK_RELEASE_MODELS } else { 'E:\github\AOSP_16_R2\AOSP_16_R2\release_model' })
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
@@ -79,6 +79,7 @@ try {
 
     # ---- real ramdisks (boot.img header v0: kernel size @8, ramdisk size @16, page size @36)
     foreach ($m in $Models) {
+        if (-not (Test-Path -LiteralPath $ReleaseModels)) { break }
         $bi = Join-Path $ReleaseModels "$m\ref\boot.img"
         if (-not (Test-Path $bi)) { continue }
         $b = [IO.File]::ReadAllBytes($bi)
