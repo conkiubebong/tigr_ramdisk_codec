@@ -1,0 +1,14 @@
+{
+  "name": "tigr_ramdisk_codec",
+  "description": "Android ramdisk codec: magic detection, decompress_auto, lz4 legacy and frame codec, gzip via tigr_compression.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "ramdisk_codec"
+  ],
+  "verified_targets": []
+}
